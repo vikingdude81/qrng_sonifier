@@ -31,6 +31,14 @@ import numpy as np
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Dict, Any
 from features import FeatureFrame
+from multiplicity import (
+    MultiplicityTracker,
+    p_two_sided_z,
+    p_upper_z,
+    z_from_autocorr,
+    z_from_bias,
+    z_from_chi_norm,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +88,8 @@ DEFAULT_TRIGGERS: List[TriggerConfig] = [
                   audio_event="burst",     severity="warning"),
     TriggerConfig("source_diverge",    threshold=0.05,  consecutive=2, cooldown=12.0,
                   audio_event="chime",     severity="critical"),
+    TriggerConfig("periodicity_alarm", threshold=4.0,   consecutive=2, cooldown=12.0,
+                  audio_event="sweep",     severity="warning"),
     TriggerConfig("regime_change",     threshold=0.30,  consecutive=1, cooldown=5.0,
                   audio_event="click",     severity="warning"),
 ]
@@ -208,6 +218,7 @@ class AnomalyDetector:
         }
         self._audio = audio and AUDIO_OK
         self._callback = callback
+        self._fdr = MultiplicityTracker(output_dir=output_dir)
 
         # Per-trigger state
         self._consecutive: Dict[str, int] = {k: 0 for k in self._triggers}
@@ -285,12 +296,19 @@ class AnomalyDetector:
             ("spectral_narrow",   qrng_frame.spectral_flat,
              lambda v, t: v < t,
              f"SpectralFlat={qrng_frame.spectral_flat:.4f} below {{}}", "qrng"),
+
+            ("periodicity_alarm", qrng_frame.periodicity_z,
+             lambda v, t: v > t,
+             f"periodicity_z={qrng_frame.periodicity_z:.2f} above {{}}", "qrng"),
         ]
 
         for name, value, condition, msg_template, src in checks:
             event = self._check(name, value, condition, msg_template, src)
             if event:
                 fired.append(event)
+
+        # Multiplicity accounting over the closed-null subset of tests.
+        self._record_pvalues(qrng_frame, {e.trigger_name for e in fired})
 
         # Source divergence (requires both frames)
         if prng_frame is not None:
@@ -323,9 +341,24 @@ class AnomalyDetector:
 
         return fired
 
-    def close(self) -> None:
+    def close(self) -> str:
+        report = self._fdr.write_report(extra_notes=[
+            "entropy/hurst/spectral_flat/KL/composite excluded from FDR pool "
+            "(no closed-form iid null); they keep consecutive+cooldown gates only",
+            "runs_z is clipped to +-5 upstream; p lower-bounded at ~3e-7",
+        ])
         self._csv.close()
         logger.info("Log closed: %s", self._log_path)
+        return report
+
+    def fdr_summary(self) -> Dict[str, Any]:
+        """Multiplicity accounting snapshot: tests run, EFP, BH survivors."""
+        return {
+            "n_tests": self._fdr.n_tests,
+            "expected_false_positives": self._fdr.expected_false_positives(),
+            "bh_critical_p": self._fdr.bh_threshold(),
+            "bh_survivors": self._fdr.survivors(),
+        }
 
     def summary(self) -> Dict[str, int]:
         """Return fire counts per trigger."""
@@ -384,6 +417,23 @@ class AnomalyDetector:
 
         logger.info("* %-8s | %-20s | %s", cfg.severity.upper(), name, msg)
         return event
+
+    def _record_pvalues(self, f: FeatureFrame, fired_names: set) -> None:
+        """Nominal p-values for every test with a closed-form iid null."""
+        n = len(f.raw_window)
+        fi = self._frame_index
+        gap_z = f.gap_test_z * 10.0 - 5.0  # invert features._gap_test norm
+        tests = {
+            "bias_drift":        p_two_sided_z(z_from_bias(f.bias, n)),
+            "autocorr_spike":    p_two_sided_z(z_from_autocorr(f.autocorr_lag1, n)),
+            "runs_anomaly":      p_two_sided_z(f.runs_z),
+            "serial_corr_lag5":  p_two_sided_z(z_from_autocorr(f.serial_corr, n)),
+            "chi_square":        p_upper_z(z_from_chi_norm(f.chi_square)),
+            "gap_test":          p_two_sided_z(gap_z),
+            "periodicity_alarm": p_upper_z(f.periodicity_z),
+        }
+        for name, p in tests.items():
+            self._fdr.add(name, p, fired=name in fired_names, frame_index=fi)
 
     @staticmethod
     def _kl_divergence(p_samples: np.ndarray, q_samples: np.ndarray) -> float:

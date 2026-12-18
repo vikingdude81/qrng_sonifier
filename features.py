@@ -12,6 +12,7 @@ Each window of uint8 samples produces a FeatureFrame:
 
 from __future__ import annotations
 import logging
+import math
 import numpy as np
 from dataclasses import dataclass
 from typing import Deque
@@ -21,6 +22,22 @@ logger = logging.getLogger(__name__)
 
 
 MAX_ENTROPY_BITS = 8.0  # uint8 theoretical max
+
+
+def _upper_tail_z(p: float) -> float:
+    """One-sided upper-tail z from p, robust down to p ~ 0."""
+    if p >= 1.0:
+        return 0.0
+    if p >= 1e-6:
+        from statistics import NormalDist
+        return NormalDist().inv_cdf(1.0 - p)
+    if p <= 0.0:
+        return 40.0
+    # asymptotic inversion of p ~ exp(-z^2/2)/(z*sqrt(2pi))
+    z = math.sqrt(-2.0 * math.log(p))
+    for _ in range(3):
+        z = math.sqrt(max(0.0, -2.0 * (math.log(p) + math.log(z) + 0.5 * math.log(2.0 * math.pi))))
+    return z
 
 
 @dataclass
@@ -39,6 +56,7 @@ class FeatureFrame:
     chi_square: float = 0.0         # Chi-square goodness of fit to uniform
     serial_corr: float = 0.0        # Serial correlation at lag > 1
     gap_test_z: float = 0.0         # Gap test for randomness
+    periodicity_z: float = 0.0      # one-sided z, Fisher-g periodogram peak
     timestamp: float = 0.0
 
 
@@ -113,7 +131,8 @@ class FeatureEngine:
         frame.chi_square = self._chi_square(w)
         frame.serial_corr = self._serial_correlation(w, lag=5)
         frame.gap_test_z = self._gap_test(w)
-        
+        frame.periodicity_z = self._periodicity_z(w)
+
         return frame
 
     @staticmethod
@@ -288,6 +307,39 @@ class FeatureEngine:
         normalized = (clipped_z + 5.0) / 10.0
         
         return float(np.clip(normalized, 0.0, 1.0))
+
+    @staticmethod
+    def _periodicity_z(w: np.ndarray) -> float:
+        """
+        Fisher-g test for a dominant spectral peak in the sample sequence.
+
+        Catches ADC-refresh periodicity, clock harmonics and stuck-bit
+        modulation — structure that flatness/entropy statistics miss
+        because it lives in sample ORDER, not in the value histogram.
+        (A photonic source with a constant-rate refresh pulse train looks
+        perfectly uniform in histogram tests; the periodogram peak gives
+        it away.)
+
+        Under an iid null the periodogram ordinates behave like iid
+        exponentials, so P(g >= g0) ~= m * exp(-(m-1) * g0) where
+        g = max ordinate / sum of ordinates and m = number of ordinates.
+        Returned as a one-sided upper-tail z in [0, 40]; 0 means no peak.
+        """
+        import math
+        n = len(w)
+        if n < 64:
+            return 0.0
+        x = w.astype(np.float64) - w.mean()
+        if np.dot(x, x) == 0:
+            return 0.0  # constant stream: no ordinates (caught by entropy)
+        power = np.abs(np.fft.rfft(x)) ** 2
+        power = power[1:]  # drop DC
+        m = power.size
+        if m == 0:
+            return 0.0
+        g = float(power.max() / power.sum())
+        p = min(1.0, m * math.exp(-(m - 1) * g))
+        return float(min(_upper_tail_z(p), 40.0))
 
     @staticmethod
     def _autocorr_lag(k: int, w: np.ndarray) -> float:

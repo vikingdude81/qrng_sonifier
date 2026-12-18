@@ -101,6 +101,13 @@ QRNG_Sonifier:
         audio_event: chime
         severity: critical
         
+      - name: periodicity_alarm
+        threshold: 4.0
+        consecutive: 2
+        cooldown: 12.0
+        audio_event: sweep
+        severity: warning
+        
       - name: regime_change
         threshold: 0.30
         consecutive: 1

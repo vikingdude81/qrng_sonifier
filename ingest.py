@@ -308,3 +308,88 @@ class QRNGIngestor:
     def get_stats(self) -> Tuple[int, int, float]:
         """Return (total_successes, total_failures, error_rate)."""
         return (self._total_successes, self._total_failures, self.error_rate)
+
+
+class ReplayIngestor:
+    """
+    File adapter: replays a raw uint8 QRNG capture through the same
+    queue API as the ANU ingestor, so offline archives (CipherStone,
+    local XIAO/SPDC collectors, ANU dumps) can drive the sonifier and
+    the dashboard without network access.
+
+    The source adapter help-wanted item on the project page starts
+    here: any collector that writes raw bytes can be pointed at the
+    sonifier by swapping QRNGIngestor -> ReplayIngestor in main.py.
+
+    Parameters
+    ----------
+    path : str
+        Raw byte file (one uint8 sample per byte).
+    batch_size : int
+        Samples per emitted batch.
+    loop : bool
+        Wrap around at EOF (useful for continuous dashboard demos).
+    rate_limit : float
+        Max samples/second emitted (0 = as fast as the pipeline takes).
+    """
+
+    def __init__(
+        self,
+        path: str,
+        batch_size: int = BATCH_SIZE,
+        loop: bool = False,
+        rate_limit: float = 0.0,
+        verbose: bool = True,
+    ):
+        self.path = path
+        self.batch_size = batch_size
+        self.loop = loop
+        self.rate_limit = rate_limit
+        self.verbose = verbose
+        self._queue: queue.Queue = queue.Queue(maxsize=QUEUE_MAX)
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._total_successes = 0
+
+    def start(self) -> None:
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._replay_loop, daemon=True)
+        self._thread.start()
+        if self.verbose:
+            print(f"[replay] replaying {self.path}")
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+
+    def get_batch(self, timeout: float = 5.0) -> Optional[np.ndarray]:
+        try:
+            return self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def queue_depth(self) -> int:
+        return self._queue.qsize()
+
+    def _replay_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if self._queue.qsize() >= QUEUE_MAX - 2:
+                time.sleep(0.05)
+                continue
+            emitted_any = False
+            with open(self.path, "rb") as f:
+                while not self._stop_event.is_set():
+                    chunk = f.read(self.batch_size)
+                    if len(chunk) == 0:
+                        break
+                    arr = np.frombuffer(chunk, dtype=np.uint8)
+                    self._queue.put(arr)
+                    self._total_successes += 1
+                    emitted_any = True
+                    if self.rate_limit > 0:
+                        time.sleep(arr.size / self.rate_limit)
+            if not (self.loop and emitted_any):
+                # single pass finished: signal end with an empty marker batch
+                self._queue.put(np.array([], dtype=np.uint8))
+                return
