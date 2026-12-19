@@ -61,16 +61,42 @@ python gui_app.py
 
 Features real-time visualization with matplotlib embedded in Tkinter.
 
-### Web Dashboard
+### Web Dashboard (Standalone)
 
-Start the web server (requires Flask):
+The dashboard runs as a single self-contained process — it wires the full
+pipeline (ingest → features → anomaly triggers → BH-FDR accounting) into the
+Flask/SocketIO server, with no audio dependencies:
 
 ```bash
-cd web_dashboard
-python app.py
+# Live ANU quantum RNG stream
+python dashboard.py
+
+# Offline archive replay (raw uint8 file, one byte per sample)
+python dashboard.py --replay capture.bin --loop --rate 8192
+
+# Custom window/port, no anomaly triggers
+python dashboard.py --window 1024 --step 256 --port 8050 --no-anomaly
 ```
 
-Then open http://127.0.0.1:5000 in your browser for live monitoring with Plotly charts.
+Then open http://127.0.0.1:5000 in your browser for live monitoring with
+Plotly charts, an anomaly feed, and the multiplicity-accounting (BH-FDR) panel.
+
+Key flags:
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--replay FILE` | live ANU | Replay a raw uint8 archive instead of the live service |
+| `--loop` | off | With `--replay`: loop the archive instead of stopping at EOF |
+| `--rate N` | 0 (unlimited) | With `--replay`: cap throughput at N samples/sec |
+| `--window` / `--step` | 512 / 128 | Sliding feature window and emit stride |
+| `--no-anomaly` | off | Disable anomaly triggers (features + FDR bookkeeping only) |
+| `--duration N` | none | Stop the feeder after N seconds (server stays up) |
+| `--output-dir` | ./output_dashboard | Anomaly log + FDR report location |
+| `--host` / `--port` | 127.0.0.1 / 5000 | Bind address |
+
+The legacy `web_dashboard/app.py` + `websocket_bridge.py` pair remains for
+embedding the dashboard into an existing `main.py` session; `dashboard.py` is
+the standalone entry point.
 
 ### Using Configuration File
 
@@ -157,6 +183,7 @@ qrng_sonifier/
 | `/api/frames` | JSON array of recent feature frames |
 | `/api/latest` | Most recent frame data |
 | `/api/anomalies` | Recent anomaly events |
+| `/api/fdr` | Multiplicity accounting snapshot (tests run, EFP, BH survivors) |
 | `/api/stats` | System statistics |
 
 ## License

@@ -105,7 +105,7 @@ class TestAutocorrelation(unittest.TestCase):
     def test_random_near_zero_ac(self):
         """Random data should have near-zero autocorrelation."""
         FeatureEngine()
-        random_data = np.random.randint(0, 256, size=512).astype(np.float64)
+        random_data = np.random.default_rng(7).integers(0, 256, size=512).astype(np.float64)
         x = random_data - random_data.mean()
         denom = np.dot(x, x)
         if denom > 0:

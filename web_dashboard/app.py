@@ -14,10 +14,13 @@ import logging
 import threading
 import time
 import os
+from pathlib import Path
 from flask import Flask, render_template, jsonify
 from flask_socketio import SocketIO, emit
 
 logger = logging.getLogger(__name__)
+
+TEMPLATES_DIR = Path(__file__).parent / "templates"
 
 
 class QRNGDashboard:
@@ -27,7 +30,7 @@ class QRNGDashboard:
         self.host = host
         self.port = port
 
-        self.app = Flask(__name__)
+        self.app = Flask(__name__, template_folder=str(TEMPLATES_DIR))
         self.app.config['SECRET_KEY'] = os.environ.get('QRNG_SECRET_KEY', 'qrng-sonifier-secret')
         self.socketio = SocketIO(self.app, cors_allowed_origins="*", async_mode='threading')
 
@@ -36,6 +39,7 @@ class QRNGDashboard:
         self._frames: list = []
         self._anomaly_events: list = []
         self._latest_frame: dict | None = None
+        self._fdr_summary: dict | None = None
 
         # Streaming state
         self._streaming = False
@@ -65,6 +69,7 @@ class QRNGDashboard:
                     'chi_square': f.get('chi_square', 0.0),
                     'serial_corr': f.get('serial_corr', 0.0),
                     'gap_test_z': f.get('gap_test_z', 0.0),
+                    'periodicity_z': f.get('periodicity_z', 0.0),
                 }
                 for f in frames
             ]
@@ -82,6 +87,14 @@ class QRNGDashboard:
             with self._lock:
                 events = self._anomaly_events[-50:]
             return jsonify({'events': events, 'count': len(events)})
+
+        @self.app.route('/api/fdr')
+        def get_fdr():
+            with self._lock:
+                if self._fdr_summary:
+                    return jsonify(self._fdr_summary)
+                return jsonify({'n_tests': 0, 'expected_false_positives': 0.0,
+                                'bh_critical_p': None, 'bh_survivors': {}})
 
         @self.app.route('/api/stats')
         def get_stats():
@@ -123,6 +136,29 @@ class QRNGDashboard:
         """Update with a new anomaly event."""
         with self._lock:
             self._anomaly_events.append({**event_data, 'timestamp': time.time()})
+
+    def push_frame(self, frame_data: dict) -> None:
+        """In-process frame push (feeder thread): update state + broadcast."""
+        self.update_frame(frame_data)
+        self._broadcast('frame_update', frame_data)
+
+    def push_anomaly(self, event_data: dict) -> None:
+        """In-process anomaly push (feeder thread): update state + broadcast."""
+        self.update_anomaly(event_data)
+        self._broadcast('anomaly_event', event_data)
+
+    def push_fdr(self, summary: dict) -> None:
+        """In-process multiplicity-accounting push (feeder thread)."""
+        with self._lock:
+            self._fdr_summary = summary
+        self._broadcast('fdr_update', summary)
+
+    def _broadcast(self, event: str, data: dict) -> None:
+        """Best-effort WebSocket broadcast; no-op when no server is running."""
+        try:
+            self.socketio.emit(event, data, broadcast=True)
+        except Exception:  # server not started (unit tests / pre-run pushes)
+            pass
 
     def start_streaming(self) -> None:
         """Enable real-time streaming."""
@@ -221,6 +257,31 @@ def generate_templates() -> None:
                         <div class="stat-value" id="gap-test">0.000</div>
                         <div class="stat-label">Gap Test Z-Score</div>
                     </div>
+                    <div class="stat-card">
+                        <div class="stat-value" id="periodicity">0.000</div>
+                        <div class="stat-label">Periodicity Z (Fisher-g)</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel">
+                <h2>Multiplicity Accounting (BH-FDR)</h2>
+                <div class="stat-grid" style="margin-top: 15px;">
+                    <div class="stat-card">
+                        <div class="stat-value" id="fdr-tests">0</div>
+                        <div class="stat-label">Tests Tracked</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-value" id="fdr-efp">0.0</div>
+                        <div class="stat-label">Expected False Positives</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-value" id="fdr-crit">—</div>
+                        <div class="stat-label">BH Critical p (5%)</div>
+                    </div>
+                </div>
+                <div id="fdr-survivors" style="margin-top: 12px; color: #aaa; font-size: 0.9em;">
+                    BH survivors: none yet
                 </div>
             </div>
         </div>
@@ -291,6 +352,19 @@ def generate_templates() -> None:
             document.getElementById('chi-square').textContent  = (frame.chi_square  || 0).toFixed(3);
             document.getElementById('serial-corr').textContent = (frame.serial_corr || 0).toFixed(3);
             document.getElementById('gap-test').textContent    = (frame.gap_test_z  || 0).toFixed(3);
+            document.getElementById('periodicity').textContent = (frame.periodicity_z || 0).toFixed(3);
+        }
+
+        function updateFdr(fdr) {
+            document.getElementById('fdr-tests').textContent = fdr.n_tests || 0;
+            document.getElementById('fdr-efp').textContent   = (fdr.expected_false_positives || 0).toFixed(1);
+            document.getElementById('fdr-crit').textContent  =
+                fdr.bh_critical_p != null ? fdr.bh_critical_p.toFixed(4) : '—';
+            const surv = fdr.bh_survivors || {};
+            const keys = Object.keys(surv);
+            document.getElementById('fdr-survivors').textContent = keys.length
+                ? 'BH survivors: ' + keys.map(k => `${k} (x${surv[k]})`).join(', ')
+                : 'BH survivors: none yet';
         }
 
         function updateAnomalies(events) {
@@ -345,6 +419,8 @@ def generate_templates() -> None:
                 .then(d => updateAnomalies(d.events));
         });
 
+        socket.on('fdr_update', (data) => updateFdr(data));
+
         initPlot();
 
         // Initial data load
@@ -354,11 +430,15 @@ def generate_templates() -> None:
         fetch('/api/anomalies')
             .then(r => r.json())
             .then(d => updateAnomalies(d.events));
+        fetch('/api/fdr')
+            .then(r => r.json())
+            .then(d => updateFdr(d));
     </script>
 </body>
 </html>'''
 
-    with open('web_dashboard/templates/index.html', 'w') as f:
+    TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
+    with open(TEMPLATES_DIR / 'index.html', 'w') as f:
         f.write(html_content)
     logger.info("Generated web dashboard template.")
 
